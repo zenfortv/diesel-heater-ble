@@ -24,6 +24,7 @@ class HeaterService : Service() {
         private set
     private lateinit var sched: Scheduler
     private lateinit var thermo: Thermostat
+    private lateinit var stages: PowerStages
     private lateinit var web: WebServer
     private lateinit var wake: PowerManager.WakeLock
     private val ticker = Executors.newSingleThreadScheduledExecutor()
@@ -61,6 +62,9 @@ class HeaterService : Service() {
         thermo.phone.startWeather()
         sched.alert = ::alert
         sched.event = ::event
+        stages = PowerStages(this, heater, sched::log, ::alert, ::event) { onState() }
+        sched.stages = stages
+        thermo.stages = stages
         web = WebServer(this, ::api) { stateMsg() }
         try { web.start(PORT) } catch (_: Exception) {}
         heater.start()
@@ -105,6 +109,7 @@ class HeaterService : Service() {
     override fun onDestroy() {
         instance = null
         ticker.shutdownNow()
+        if (::stages.isInitialized) stages.stop()
         if (::thermo.isInitialized) thermo.phone.stop()
         bus.shutdownNow()
         web.stop()
@@ -208,6 +213,7 @@ class HeaterService : Service() {
 
     private val appVersion by lazy { try { packageManager.getPackageInfo(packageName, 0).versionName ?: "" } catch (_: Exception) { "" } }
     private fun fullState(): JSONObject = heater.state().put("smart", if (::thermo.isInitialized) thermo.state() else Thermostat.DEFAULTS)
+        .put("stages", if (::stages.isInitialized) stages.state() else PowerStages.DEFAULTS)
         .put("app_version", appVersion)
     private fun stateMsg() = JSONObject().put("type", "state").put("state", fullState()).toString()
 
@@ -233,8 +239,9 @@ class HeaterService : Service() {
             "power", "level", "auto_start_stop", "builtin_timer", "off_timer", "on_timer", "snooze", "max_run" ->
                 if (thermo.enabled) JSONObject().put("ok", false).put("locked", true).put("error", "Locked while Auto thermostat is on")
                 else when (p) {
-                    "power" -> ok(h.power(b.optBoolean("on")).also { if (it && b.optBoolean("on")) sched.setOnTimer(null) })
-                    "level" -> ok(h.setLevel(b.optDouble("level")))
+                    "power" -> ok((if (b.optBoolean("on")) stages.on(null, "power button") else stages.off("power button"))
+                        .also { if (it && b.optBoolean("on")) sched.setOnTimer(null) })
+                    "level" -> { stages.userSet(); ok(h.setLevel(b.optDouble("level"))) }
                     "auto_start_stop" -> ok(h.setAutoStartStop(b.optBoolean("on")))
                     "builtin_timer" -> ok(h.setBuiltinTimer(b.getString("start"), b.optInt("duration", 60), b.optBoolean("enabled")))
                     "off_timer" -> { sched.setOffTimer(if (b.isNull("minutes")) null else b.optDouble("minutes")); warnNote(sched.warnAt()); sched.snapshot() }
@@ -248,7 +255,12 @@ class HeaterService : Service() {
                     // classic style while burning: the heater's own thermostat gets it too; a heating plan runs in level mode
                     // (and the burner off: the target is stored, used at the next start)
                     ok(if (thermo.classic && h.running) h.setTemperature(thermo.targetNow()) else { ticker.execute { thermo.tick() }; true })
-                } else ok(h.setTemperature(b.optDouble("temperature")))
+                } else { stages.userSet(); ok(h.setTemperature(b.optDouble("temperature"))) }
+            }
+            // start-up / shut-down stages: POST the settings, or {skip: true} to end the running one now
+            "stages" -> {
+                if (method == "POST") { if (b.optBoolean("skip")) ok(stages.skip()).also { onState() } else { stages.configure(b); stages.state() } }
+                else stages.state()
             }
             "smart" -> { thermo.configure(b); onState(); thermo.state() }
             "ack" -> { thermo.ack(b.getString("key")); onState(); ok(true) }
@@ -306,6 +318,7 @@ class HeaterService : Service() {
         if (!s.optBoolean("connected")) return (if (s.optBoolean("connecting")) "Connecting…" else "Searching for heater…") to s.optString("last_error")
         val sm = s.optJSONObject("smart")
         val room = sm?.takeIf { it.has("room") }?.let { " · room ${ThermoLogic.fmt(it.getDouble("room"))}°" } ?: ""
+        stages.summary()?.let { return it to (if (sm != null && sm.optBoolean("enabled")) "Auto thermostat ${ThermoLogic.fmt(sm.optDouble("target"))}°$room" else nextTxt()) }
         if (sm != null && sm.optBoolean("enabled"))
             return "Auto thermostat ${ThermoLogic.fmt(sm.optDouble("target"))}°$room" to sm.optString("status")
         val step = STEP[s.optInt("running_step", 0)] ?: if (heater.running) "On" else "Off"

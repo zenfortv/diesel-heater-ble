@@ -214,6 +214,10 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
     <div class="card errcard" id="alarmCard" hidden><b id="alarmTitle"></b><p id="alarmTxt" class="mute"></p>
       <button class="primary" id="alarmOk" style="width:100%">OK, keep working</button></div>
     <div class="card errcard" id="errCard" hidden><b id="errTitle"></b><p id="errTip" class="mute"></p></div>
+    <div class="card" id="stageCard" hidden>
+      <div class="row between"><span><b id="stageTitle"></b><br><span class="mute" id="stageTxt"></span></span>
+        <button class="small" id="stageSkip">Skip</button></div>
+    </div>
 
     <div class="card">
       <div class="seg"><button id="modeTemp">Thermostat</button><button id="modeLevel">Power level</button></div>
@@ -362,6 +366,24 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
         <label class="f" id="smPhoneOffL">Extra phone correction<select id="smPhoneOff"></select></label>
       </div>
       <p class="mute" id="smTxt"></p>
+    </div>
+
+    <div class="card" id="stagesCard" hidden>
+      <h2>Start-up and shut-down</h2>
+      <p class="mute">For every start and stop made by the app (power button, timers, countdowns, Auto thermostat).</p>
+      <div class="row between"><span>Start-up stage<br><span class="mute">after switching on, run at this level, then back to the normal setting</span></span>
+        <label class="sw"><input type="checkbox" id="stStartOn"><i></i></label></div>
+      <div class="grid2" id="stStartBox">
+        <label class="f">Level<select id="stStartLvl"></select></label>
+        <label class="f">For<select id="stStartS"></select></label>
+      </div>
+      <div class="row between"><span>Shut-down stage<br><span class="mute">before switching off, run at this level, then switch off</span></span>
+        <label class="sw"><input type="checkbox" id="stStopOn"><i></i></label></div>
+      <div class="grid2" id="stStopBox">
+        <label class="f">Level<select id="stStopLvl"></select></label>
+        <label class="f">For<select id="stStopS"></select></label>
+      </div>
+      <p class="mute" id="stTxt" style="margin-bottom:0"></p>
     </div>
 
     <div class="card" id="optCard">
@@ -978,7 +1000,9 @@ function render() {
   const frac = setVal == null ? 0 : setMode === "temp" ? (setVal - 8) / 28 : setVal / 10;
   $("arc").setAttribute("stroke-dasharray", `${(clamp(frac, 0, 1) * 100).toFixed(1)} 100`);
   const running = on || step === 1 || step === 2 || step === 3;
-  $("powerTxt").textContent = running ? "Turn off" : "Turn on";
+  const stg = h.stages?.active;  // start-up / shut-down stage running now (Android app)
+  const shutting = stg?.kind === "stop";
+  $("powerTxt").textContent = shutting ? "Keep on" : running ? "Turn off" : "Turn on";
   // auto thermostat: one switch; while it's on the power button and everything that switches the heater is locked
   $("autoHome").hidden = !h.smart;
   $("autoHome").classList.toggle("on", !!sm);
@@ -1002,8 +1026,9 @@ function render() {
   $("powerBtn").hidden = !!sm;
   $("modeTemp").parentElement.hidden = !!sm;
   lockAll(!!sm);
-  $("powerBtn").className = "power " + (running ? "danger" : "primary");
+  $("powerBtn").className = "power " + (running && !shutting ? "danger" : "primary");
   $("powerBtn").disabled = !conn;
+  renderStages(h.stages, conn);
   // setpoint
   $("modeTemp").classList.toggle("on", setMode === "temp");
   $("modeLevel").classList.toggle("on", setMode === "level");
@@ -1205,9 +1230,50 @@ $("cDemo").onclick = () => { if (MODE !== "demo") location.hash = "demo", locati
 $("cClose").onclick = () => $("dlgConnect").close();
 
 $("powerBtn").onclick = () => {
+  // during the shut-down stage the button keeps it on (it is still burning)
+  if (S.stages?.active?.kind === "stop") return act(api("api/power", "POST", {on: true}), "Kept on").then(load);
   const running = !!S.running_state || [1, 2, 3].includes(S.running_step);
-  act(api("api/power", "POST", {on: !running}), running ? "Turning off…" : "Starting…").then(load);
+  const st = S.stages || {};
+  act(api("api/power", "POST", {on: !running}), running ? (st.stop_on && S.running_step !== 4 ? "Shut-down stage, then off" : "Turning off…")
+    : st.start_on ? `Starting · level ${st.start_level} for ${secTxt(st.start_s)}` : "Starting…").then(load);
 };
+/* start-up / shut-down stages (Android app): Heater tab settings + Home card while one runs */
+const STAGE_S = [10, 30, 60, 120, 300, 600];
+function secTxt(s) { return s < 60 ? `${s} s` : `${s / 60} min`; }
+const lvlOpts = Array.from({length: 10}, (_, i) => `<option value="${i + 1}">level ${i + 1}</option>`).join("");
+const sOpts = STAGE_S.map(s => `<option value="${s}">${secTxt(s)}</option>`).join("");
+$("stStartLvl").innerHTML = $("stStopLvl").innerHTML = lvlOpts;
+$("stStartS").innerHTML = $("stStopS").innerHTML = sOpts;
+var stageTick;  // var: render() may run before this line
+function renderStages(st, conn) {
+  $("stagesCard").hidden = !st;
+  const a = st?.active;
+  $("stageCard").hidden = !a || !conn;
+  clearTimeout(stageTick);
+  if (a && conn) {
+    const left = Math.max(0, Math.round(a.until - Date.now() / 1000));
+    const t = left >= 60 ? `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}` : `${left} s`;
+    $("stageTitle").textContent = a.kind === "start" ? `Start-up stage · level ${a.level}` : `Shut-down stage · level ${a.level}`;
+    $("stageTxt").textContent = a.kind === "start" ? `${t} left, then ${a.then || "the current setting"}` : `switches off in ${t}`;
+    $("stageSkip").textContent = a.kind === "start" ? "Skip" : "Off now";
+    stageTick = setTimeout(() => renderStages(S.stages, !!S.connected && !S.paused), 1000);
+  }
+  if (!st || $("stagesCard").contains(document.activeElement)) return;
+  $("stStartOn").checked = !!st.start_on; $("stStopOn").checked = !!st.stop_on;
+  $("stStartBox").hidden = !st.start_on; $("stStopBox").hidden = !st.stop_on;
+  $("stStartLvl").value = st.start_level; $("stStopLvl").value = st.stop_level;
+  $("stStartS").value = st.start_s; $("stStopS").value = st.stop_s;
+  $("stTxt").textContent = [st.start_on ? `On: level ${st.start_level} for ${secTxt(st.start_s)}, counted from the power-on (ignition included), then the normal setting.` : "",
+    st.stop_on ? `Off: level ${st.stop_level} for ${secTxt(st.stop_s)}, then the heater does its own cool-down. Safety stops skip it.` : ""].filter(Boolean).join(" ") ||
+    "Both off: the heater switches on and off straight away.";
+}
+function sendStages() {
+  act(api("api/stages", "POST", {start_on: $("stStartOn").checked, start_level: +$("stStartLvl").value, start_s: +$("stStartS").value,
+    stop_on: $("stStopOn").checked, stop_level: +$("stStopLvl").value, stop_s: +$("stStopS").value}), "Saved")
+    .then(() => { document.activeElement?.blur(); load(); });
+}
+["stStartOn", "stStartLvl", "stStartS", "stStopOn", "stStopLvl", "stStopS"].forEach(id => { $(id).onchange = sendStages; });
+$("stageSkip").onclick = () => act(api("api/stages", "POST", {skip: true}), S.stages?.active?.kind === "stop" ? "Switching off" : "Stage skipped").then(load);
 $("modeTemp").onclick = () => { if (setMode !== "temp") { setMode = "temp"; setVal = S.set_temp || 21; render(); act(api("api/temperature", "POST", {temperature: setVal}), "Thermostat mode"); } };
 $("modeLevel").onclick = () => { if (setMode !== "level") { setMode = "level"; setVal = S.set_level || 5; render(); act(api("api/level", "POST", {level: setVal}), "Power level mode"); } };
 let debounce;

@@ -3,6 +3,7 @@ package io.github.zenfortv.dieselheater
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.math.roundToInt
 
 /** Auto thermostat: the heater's own thermostat mode only turns the power down near the target and never
  *  stops, so here the burner is switched fully on below the target and off above it. The room sensor keeps
@@ -44,6 +45,8 @@ class Thermostat(
 
     @Volatile var enabled = cfg.optBoolean("enabled")
         private set
+    /** start-up / shut-down stages (set by the service) */
+    @Volatile var stages: PowerStages? = null
     private fun d(k: String) = cfg.optDouble(k, DEFAULTS.optDouble(k))
     private fun save() = prefs.edit().putString("thermo", cfg.toString()).apply()
     private val phoneSource get() = cfg.optString("source") == "phone"
@@ -239,6 +242,9 @@ class Thermostat(
             volt = volt(f).first,
             crossRoom = if (phoneSource && burnerOn) heaterRoom() else null,
         )
+        val st = stages
+        // a shut-down stage keeps the burner on for up to 10 min: the switch-off that follows is ours, not the panel's
+        if (st?.stopping == true) logic.expectOffUntil = nowS() + ThermoLogic.EXPECT_S
         val dcs = logic.step(settings(), enabled, r, nowS(), eager)
         dcs.setActive?.let { enabled = it; cfg.put("enabled", it); save() }
         status = dcs.status
@@ -253,17 +259,25 @@ class Thermostat(
         when (dcs.act) {
             Act.START -> {
                 // a plan runs the heater in level mode at the plan's level; classic uses the heater's own thermostat mode
-                val ok = heater.power(true) && (dcs.level?.let { heater.setLevel(it.toDouble()) } ?: heater.setTemperature(targetNow()))
+                // through the start-up stage (if on): the plan's level / the target come after it
+                val want = dcs.level?.let { HeatSetting(false, it) } ?: HeatSetting(true, targetNow().roundToInt())
+                val ok = st?.on(want, "auto thermostat")
+                    ?: (heater.power(true) && (dcs.level?.let { heater.setLevel(it.toDouble()) } ?: heater.setTemperature(targetNow())))
                 if (dcs.level != null) levelSentAt = nowS()
                 log("on", dcs.log + if (ok) "" else " (no answer)")
                 if (ok) event("Heater started by the auto thermostat · room $room · target ${ThermoLogic.fmt(targetNow())}°" +
                     (dcs.level?.let { " · level $it" } ?: ""))
             }
-            Act.STOP -> {
-                val ok = heater.power(false)
-                dcs.log?.let { log("off", it + if (ok) "" else " (no answer, retrying)") }
-                if (ok && dcs.log != null) event("Heater stopped by the auto thermostat · room $room")
-                else alert("Couldn't switch the heater off (no answer). Check it.")
+            Act.STOP -> if (st?.stopping == true && logic.lockout == null && dcs.log?.startsWith("safety") != true) {
+                // the shut-down stage is already on its way to off
+            } else {
+                // safety stops (lockout, ceiling, sensor) skip the shut-down stage
+                val safety = logic.lockout != null || dcs.log?.startsWith("safety") == true
+                val ok = st?.off("auto thermostat", immediate = safety) ?: heater.power(false)
+                val staged = st?.stopping == true
+                dcs.log?.let { log("off", it + (if (staged) " · shut-down stage first" else "") + if (ok) "" else " (no answer, retrying)") }
+                if (ok && dcs.log != null) event((if (staged) "Auto thermostat: shut-down stage, then off" else "Heater stopped by the auto thermostat") + " · room $room")
+                else if (!ok) alert("Couldn't switch the heater off (no answer). Check it.")
             }
             Act.NONE -> {
                 dcs.log?.let {
@@ -272,7 +286,8 @@ class Thermostat(
                 }
                 // the plan changed the level: send it once the burner is heating (not during ignition), at most every 20 s
                 val lv = dcs.level
-                if (lv != null && enabled && r.burnerOn && r.step == 3 && nowS() - levelSentAt > 20 &&
+                // (not during a start-up / shut-down stage: that one holds its own level)
+                if (lv != null && enabled && st?.active != true && r.burnerOn && r.step == 3 && nowS() - levelSentAt > 20 &&
                     (f.optInt("running_mode", -1) != 1 || f.optInt("set_level", -1) != lv)) {
                     levelSentAt = nowS()
                     val was = f.optInt("set_level", -1)

@@ -8,6 +8,7 @@ import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.ZoneId
+import kotlin.math.roundToInt
 
 /** Heating alarms (on at a time, off N minutes later), the switch-off countdown with its 5-minute warning
  *  and snooze, and the safety cap. Same data and API as LocalHub in web/index.html and scheduler.py,
@@ -23,6 +24,7 @@ class Scheduler(private val file: File, private val heater: HeaterLink) {
     private var last = nowS()
     private var onSince: Double? = null
     var thermostat: Thermostat? = null
+    lateinit var stages: PowerStages
     var alert: ((String) -> Unit)? = null
     var event: ((String) -> Unit)? = null
     // thermostat messages arrive from its own thread: queued, folded into history under this lock
@@ -215,13 +217,18 @@ class Scheduler(private val file: File, private val heater: HeaterLink) {
 
     fun nextEvent(): JSONObject? = synchronized(this) { nextEvents(1).optJSONObject(0) }
 
+    // through the start-up / shut-down stages (PowerStages)
     private fun exec(e: JSONObject): Boolean {
-        if (e.getString("action") == "off") return heater.power(false)
-        var ok = heater.power(true)
-        val v = e.optDouble("value", 0.0)
-        if (ok && e.optString("mode") == "temp" && v > 0) ok = heater.setTemperature(v)
-        else if (ok && e.optString("mode") == "level" && v > 0) ok = heater.setLevel(v)
-        return ok
+        val src = e.getString("src")
+        if (e.getString("action") == "off") return stages.off(src)
+        val v = e.optDouble("value", 0.0).roundToInt()
+        val want = when {
+            v <= 0 -> null
+            e.optString("mode") == "temp" -> HeatSetting(true, v)
+            e.optString("mode") == "level" -> HeatSetting(false, v)
+            else -> null
+        }
+        return stages.on(want, src)
     }
 
     private fun record(e: JSONObject, result: String) {
@@ -273,7 +280,7 @@ class Scheduler(private val file: File, private val heater: HeaterLink) {
                 } else {
                     // off: a switch-off countdown still pending has nothing left to do
                     data.put("off_timer", JSONObject.NULL).remove("off_src")
-                    event?.invoke("Heater stopped by " + when {
+                    event?.invoke((if (stages.stopping) "Shut-down stage, then off · by " else "Heater stopped by ") + when {
                     src == "countdown" -> "the countdown"
                     src.startsWith("safety") -> "the $src"
                     else -> src
